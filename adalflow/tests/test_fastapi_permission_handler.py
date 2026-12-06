@@ -19,7 +19,7 @@ import time
 from typing import Optional, List
 from unittest.mock import Mock, patch, MagicMock
 from datetime import datetime
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
 
 from adalflow.apps.fastapi_permission_handler import (
@@ -598,6 +598,95 @@ async def test_edge_cases():
     queue.pending_requests.pop(request_id, None)
     queue.responses.pop(request_id, None)
     # Should not raise even though already cleaned up
+
+
+def _require_approver_token(x_approver_token: Optional[str] = Header(default=None)):
+    """Example auth dependency used to protect the approval routes in tests."""
+    if x_approver_token != "secret":
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return "approver"
+
+
+class TestApprovalRouteDependencies:
+    """Approval routes honor caller-supplied FastAPI dependencies (issue #526)."""
+
+    AUTH = {"X-Approver-Token": "secret"}
+
+    def _make_handler(self):
+        return FastAPIPermissionHandler(
+            timeout_seconds=5,
+            dependencies=[Depends(_require_approver_token)],
+        )
+
+    def _seed_pending(self, handler, request_id="auth-req"):
+        handler.approval_queue.request_metadata[request_id] = ApprovalRequest(
+            request_id=request_id,
+            tool_name="send_email",
+            tool_args=[],
+            tool_kwargs={"to": "someone@example.com"},
+            timestamp=datetime.now(),
+            status="pending",
+        )
+        return request_id
+
+    def test_routes_reject_unauthenticated_callers(self):
+        handler = self._make_handler()
+        request_id = self._seed_pending(handler)
+        client = TestClient(handler.app)
+
+        assert client.get("/api/v1/approvals/pending").status_code == 401
+        assert client.get("/api/v1/approvals/stats").status_code == 401
+        assert client.get(f"/api/v1/approvals/{request_id}").status_code == 401
+        assert client.delete(f"/api/v1/approvals/{request_id}").status_code == 401
+        response = client.post(
+            f"/api/v1/approvals/{request_id}/approve",
+            json={"request_id": request_id, "outcome": "proceed_once"},
+        )
+        assert response.status_code == 401
+
+        # Nothing was approved or cancelled by the rejected calls.
+        assert handler.approval_queue.request_metadata[request_id].status == "pending"
+
+    def test_routes_allow_authenticated_callers(self):
+        handler = self._make_handler()
+        request_id = self._seed_pending(handler)
+        client = TestClient(handler.app)
+
+        pending = client.get("/api/v1/approvals/pending", headers=self.AUTH)
+        assert pending.status_code == 200
+        assert [r["request_id"] for r in pending.json()] == [request_id]
+
+        detail = client.get(f"/api/v1/approvals/{request_id}", headers=self.AUTH)
+        assert detail.status_code == 200
+        assert detail.json()["tool_name"] == "send_email"
+
+    def test_custom_prefix_is_protected(self):
+        handler = FastAPIPermissionHandler(
+            api_prefix="/custom/approvals",
+            dependencies=[Depends(_require_approver_token)],
+        )
+        client = TestClient(handler.app)
+
+        assert client.get("/custom/approvals/pending").status_code == 401
+        assert (
+            client.get("/custom/approvals/pending", headers=self.AUTH).status_code
+            == 200
+        )
+
+    def test_warns_when_no_dependencies(self, caplog):
+        logger = "adalflow.apps.fastapi_permission_handler"
+        with caplog.at_level("WARNING", logger=logger):
+            FastAPIPermissionHandler()
+        assert any(
+            "no authentication dependencies" in r.getMessage() for r in caplog.records
+        )
+
+        caplog.clear()
+        with caplog.at_level("WARNING", logger=logger):
+            self._make_handler()
+        assert not any(
+            "no authentication dependencies" in r.getMessage() for r in caplog.records
+        )
 
 
 if __name__ == "__main__":
