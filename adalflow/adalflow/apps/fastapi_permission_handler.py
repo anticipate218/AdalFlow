@@ -3,9 +3,9 @@ FastAPI Permission Handler for REST API-based tool approval flow.
 """
 
 import asyncio
-from typing import Dict, Optional, List
+from typing import Any, Dict, Optional, List, Sequence
 from datetime import datetime
-from fastapi import FastAPI, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException
 from pydantic import BaseModel
 from adalflow.apps.permission_manager import (
     PermissionManager,
@@ -147,6 +147,7 @@ class FastAPIPermissionHandler(PermissionManager):
         approval_mode: str = "default",
         timeout_seconds: Optional[int] = None,
         api_prefix: str = "/api/v1/approvals",
+        dependencies: Optional[Sequence[Any]] = None,
     ):
         """
         Initialize FastAPI permission handler.
@@ -156,9 +157,23 @@ class FastAPIPermissionHandler(PermissionManager):
             approval_mode: Mode for handling approvals
             timeout_seconds: Timeout for approval requests in seconds. None means no timeout.
             api_prefix: URL prefix for API endpoints
+            dependencies: FastAPI dependencies (for example ``[Depends(verify_approver)]``)
+                applied to every approval route. Use this to authenticate approvers.
+                If omitted, the routes are unauthenticated and any client that can
+                reach the app can read and approve pending tool calls.
         """
         self.approval_queue = ApprovalQueue(timeout_seconds)
         self.api_prefix = api_prefix
+        self.dependencies = list(dependencies or [])
+
+        if not self.dependencies:
+            log.warning(
+                "FastAPIPermissionHandler approval routes under '%s' have no "
+                "authentication dependencies; any client that can reach the app "
+                "can approve gated tool calls. Pass dependencies=[Depends(...)] "
+                "to protect them.",
+                api_prefix,
+            )
 
         # Create or use existing FastAPI app
         self.app = app or FastAPI(
@@ -176,15 +191,16 @@ class FastAPIPermissionHandler(PermissionManager):
 
     def _register_endpoints(self):
         """Register FastAPI endpoints for approval management."""
+        router = APIRouter(dependencies=self.dependencies)
 
-        @self.app.get(
+        @router.get(
             f"{self.api_prefix}/pending", response_model=List[ApprovalRequest]
         )
         async def get_pending_approvals():
             """Get all pending approval requests."""
             return self.approval_queue.get_pending_requests()
 
-        @self.app.get(
+        @router.get(
             f"{self.api_prefix}/{{request_id}}", response_model=ApprovalRequest
         )
         async def get_approval_request(request_id: str):
@@ -193,7 +209,7 @@ class FastAPIPermissionHandler(PermissionManager):
                 raise HTTPException(status_code=404, detail="Request not found")
             return self.approval_queue.request_metadata[request_id]
 
-        @self.app.post(f"{self.api_prefix}/{{request_id}}/approve")
+        @router.post(f"{self.api_prefix}/{{request_id}}/approve")
         async def approve_request(request_id: str, response: ApprovalResponse):
             """Approve or reject a tool execution request."""
             log.info(
@@ -248,7 +264,7 @@ class FastAPIPermissionHandler(PermissionManager):
                 "response_data": response.response_data,
             }
 
-        @self.app.delete(f"{self.api_prefix}/{{request_id}}")
+        @router.delete(f"{self.api_prefix}/{{request_id}}")
         async def cancel_request(request_id: str):
             """Cancel a pending approval request."""
             if request_id not in self.approval_queue.request_metadata:
@@ -259,7 +275,7 @@ class FastAPIPermissionHandler(PermissionManager):
 
             return {"status": "cancelled", "request_id": request_id}
 
-        @self.app.get(f"{self.api_prefix}/stats")
+        @router.get(f"{self.api_prefix}/stats")
         async def get_approval_stats():
             """Get statistics about approval requests."""
             metadata = self.approval_queue.request_metadata
@@ -279,6 +295,8 @@ class FastAPIPermissionHandler(PermissionManager):
             }
 
             return stats
+
+        self.app.include_router(router)
 
     async def _api_approval_callback(self, request: FunctionRequest) -> ApprovalOutcome:
         """
